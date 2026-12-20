@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- White X: two crossing bars on black -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,30 L44,30 L78,78 L64,78 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M78,30 L64,30 L30,78 L44,78 Z" />
+</vector>
