@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.XDownloader" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#141824</item>
+        <item name="android:colorPrimaryDark">#141824</item>
+        <item name="android:colorAccent">#0088FF</item>
+        <item name="android:statusBarColor">#F5F7FC</item>
+        <item name="android:navigationBarColor">#F4F2FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowBackground">#F5F7FC</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

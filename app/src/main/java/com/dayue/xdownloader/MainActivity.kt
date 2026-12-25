@@ -1,13 +1,15 @@
 package com.dayue.xdownloader
 
 import android.Manifest
-import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
@@ -17,14 +19,21 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -32,6 +41,8 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -49,13 +60,17 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * X下载器：粘贴/分享 X (Twitter) 公开帖子链接，解析并下载其中的视频/GIF。
+ * X下载器 v2.0：粘贴/分享 X (Twitter) 公开帖子链接，解析并下载其中的视频/GIF。
+ *
+ * v2.0 新增：液态玻璃 UI（Compose + Kyant0 Backdrop，见 LiquidGlass.kt，
+ * 失败回退普通 View UI）、下载/历史/设置三标签、批量链接队列、
+ * 历史管理（删除/重新下载/复制）、画质记忆、剪贴板自动识别。
  *
  * 主解析走 X 官方 syndication 接口（见 [XSyndication]），失败时自动
- * 降级到内置 yt-dlp。只支持公开帖子，不登录、不使用 Cookie。
+ * 降级到内置 yt-dlp。只支持公开帖子，不登录、不使用 Cookie、不绕过权限。
  * 文件保存到系统相册 Movies/XDownloader。
  */
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
 
     // ------------------------------------------------------------ models
 
@@ -73,7 +88,7 @@ class MainActivity : Activity() {
                     else "${bitrate / 1000}kbps"
                 } else null
                 return listOfNotNull(res, rate).joinToString(" · ").ifEmpty { "MP4" }
-        }
+            }
         val qualityTag: String
             get() = when {
                 width > 0 && height > 0 -> "${width}x$height"
@@ -108,6 +123,14 @@ class MainActivity : Activity() {
         enum class Kind { INVALID, PRIVATE, NO_MEDIA, NETWORK, FORBIDDEN }
     }
 
+    /** One entry of the batch download queue. */
+    private class QueueItem(val link: String) {
+        var state: String = "等待中"
+        var detail: String = ""
+        var done: Boolean = false
+        var failed: Boolean = false
+    }
+
     // -------------------------------------------------------------- state
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -119,14 +142,33 @@ class MainActivity : Activity() {
     private val processId = "xdownloader"
     private var currentTweet: TweetInfo? = null
     private var currentTweetId: String? = null
+    private val queueItems = mutableListOf<QueueItem>()
+    private var pendingClipboardText: String? = null
+    private var clipboardCheckedOnce = false
+
+    // Compose liquid-glass shell tab bridge (lazy: a Compose failure
+    // can never block the View UI fallback).
+    private val liquidTabState: androidx.compose.runtime.MutableIntState by lazy {
+        androidx.compose.runtime.mutableIntStateOf(0)
+    }
+    @Volatile private var liquidShellActive = false
+    private var currentTab = 0
 
     // -------------------------------------------------------------- views
 
+    private lateinit var pages: List<ScrollView>
+    private lateinit var fallbackNav: LinearLayout
+    private val fallbackNavItems = mutableListOf<TextView>()
     private lateinit var urlInput: EditText
     private lateinit var parseButton: Button
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var cancelButton: Button
+    private lateinit var clipboardBanner: LinearLayout
+    private lateinit var clipboardBannerText: TextView
+    private lateinit var queueCard: LinearLayout
+    private lateinit var queueSummary: TextView
+    private lateinit var queueBox: LinearLayout
     private lateinit var resultBox: LinearLayout
     private lateinit var coverImage: ImageView
     private lateinit var authorText: TextView
@@ -135,13 +177,85 @@ class MainActivity : Activity() {
     private lateinit var downloadSelectedButton: Button
     private lateinit var downloadAllButton: Button
     private lateinit var historyBox: LinearLayout
+    private lateinit var historyCountText: TextView
+    private lateinit var glassStatusText: TextView
+    private lateinit var engineStatusText: TextView
+    private val settingHosts = mutableMapOf<String, LiquidToggleHostView>()
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    // ------------------------------------------------------------ settings
+
+    private fun settings(): SharedPreferences =
+        getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    private fun prefBool(key: String, def: Boolean): Boolean =
+        settings().getBoolean(key, def)
+
+    private fun setPrefBool(key: String, value: Boolean) {
+        settings().edit().putBoolean(key, value).apply()
+        settingHosts[key]?.setCheckedSilent(value)
+    }
+
+    private val clipboardAuto: Boolean get() = prefBool(KEY_CLIPBOARD, true)
+    private val highestFirst: Boolean get() = prefBool(KEY_HIGHEST, true)
+    private val rememberQuality: Boolean get() = prefBool(KEY_REMEMBER, true)
+    private val batchAllMedia: Boolean get() = prefBool(KEY_BATCH_ALL, true)
+    private val fallbackEnabled: Boolean get() = prefBool(KEY_FALLBACK, true)
+
+    // ------------------------------------------------------------ lifecycle
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildUi()
+        try {
+            window.statusBarColor = Color.parseColor("#F5F7FC")
+            window.navigationBarColor = Color.parseColor("#F4F2FB")
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        } catch (t: Throwable) { /* best effort */ }
+
+        val root = buildUi()
         renderHistory()
+        renderQueue()
+
+        // v2.0 liquid glass shell: Compose + Kyant0 Backdrop hosts the
+        // View pages; the floating bottom tabs refract page + labels.
+        // Any setup failure falls back to the plain View UI below.
+        var shellOk = false
+        try {
+            setContent {
+                XLiquidShell(
+                    content = root,
+                    tabs = listOf("↓" to "下载", "◷" to "历史", "⚙" to "设置"),
+                    selected = liquidTabState,
+                    onSelect = { selectTab(it) }
+                )
+            }
+            shellOk = true
+            liquidShellActive = true
+        } catch (t: Throwable) {
+            shellOk = false
+        }
+        if (!shellOk) {
+            try {
+                (root.parent as? ViewGroup)?.removeView(root)
+            } catch (t: Throwable) { /* ignore */ }
+            fallbackNav.visibility = View.VISIBLE
+            val statusH = resources.getIdentifier(
+                "status_bar_height", "dimen", "android")
+                .takeIf { it > 0 }?.let { resources.getDimensionPixelSize(it) } ?: dp(24)
+            root.setPadding(0, statusH, 0, 0)
+            root.setBackgroundColor(Color.parseColor("#F5F7FC"))
+            setContentView(root)
+        }
+        glassStatusText.text =
+            if (liquidShellActive)
+                "液态玻璃：Kyant0 Backdrop 2.0.2 真折射（底栏药丸 + LiquidToggle 开关）"
+            else
+                "液态玻璃：Compose 壳启动失败，已回退普通界面（功能不受影响）"
+        selectTab(0, animate = false)
         initEngine()
         handleIntent(intent, autoParse = true)
     }
@@ -152,6 +266,16 @@ class MainActivity : Activity() {
         handleIntent(intent, autoParse = true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Clipboard is only readable while focused; check shortly
+        // after returning to the foreground.
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (!isFinishing) checkClipboard()
+        }, if (clipboardCheckedOnce) 350 else 700)
+        clipboardCheckedOnce = true
+    }
+
     private fun handleIntent(intent: Intent?, autoParse: Boolean) {
         val text = when (intent?.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -159,99 +283,262 @@ class MainActivity : Activity() {
             else -> null
         }?.trim()
         if (!text.isNullOrEmpty()) {
+            selectTab(0, animate = false)
             urlInput.setText(text)
+            markClipboardHandled(text)
             if (autoParse) startParse()
         }
     }
 
     // ----------------------------------------------------------------- UI
 
-    private fun buildUi() {
+    private fun buildUi(): LinearLayout {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
         }
 
-        // Header: black bar, white 𝕏 logo text.
+        // Header: line-art 𝕏 badge + title (near-white, glassy).
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            setPadding(dp(20), dp(18), dp(20), dp(16))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(6))
         }
         header.addView(TextView(this).apply {
-            text = "𝕏  X下载器"
-            setTextColor(Color.WHITE)
-            textSize = 24f
+            text = "𝕏"
+            textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
-        })
-        header.addView(TextView(this).apply {
-            text = "仅支持公开帖子；国内使用需代理/VPN（走系统网络）"
-            setTextColor(0xFFBDBDBD.toInt())
-            textSize = 13f
-            setPadding(0, dp(6), 0, 0)
-        })
-        root.addView(header)
-
-        val body = LinearLayout(this).apply {
+            setTextColor(INK)
+            gravity = Gravity.CENTER
+            background = glassBg(16, 0.72f)
+        }, LinearLayout.LayoutParams(dp(46), dp(46)))
+        val titleBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(12), 0, 0, 0)
+        }
+        titleBox.addView(TextView(this).apply {
+            text = "X下载器"
+            textSize = 21f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(INK)
+        })
+        titleBox.addView(TextView(this).apply {
+            text = "v2.0 · 仅公开帖子 · 国内需代理/VPN"
+            textSize = 12f
+            setTextColor(MUTED)
+        })
+        header.addView(titleBox)
+        root.addView(header, matchWrap())
+
+        val downloadPage = pageScroll(buildDownloadPage())
+        val historyPage = pageScroll(buildHistoryPage())
+        val settingsPage = pageScroll(buildSettingsPage())
+        pages = listOf(downloadPage, historyPage, settingsPage)
+        val frame = FrameLayout(this)
+        pages.forEach {
+            frame.addView(it, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        root.addView(frame, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Fallback bottom bar (only shown if the Compose shell fails).
+        fallbackNav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.argb(235, 255, 255, 255))
+            setPadding(dp(12), dp(6), dp(12), dp(10))
+            visibility = View.GONE
+        }
+        listOf("↓  下载", "◷  历史", "⚙  设置").forEachIndexed { i, label ->
+            val item = TextView(this).apply {
+                text = label
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(10))
+                setOnClickListener { selectTab(i) }
+            }
+            fallbackNavItems += item
+            fallbackNav.addView(item, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(fallbackNav, matchWrap())
+        return root
+    }
+
+    private fun pageScroll(content: LinearLayout): ScrollView =
+        ScrollView(this).apply {
+            isFillViewport = true
+            addView(content)
         }
 
-        urlInput = EditText(this).apply {
-            hint = "粘贴 X 帖子链接，如 https://x.com/NASA/status/…"
-            textSize = 15f
-            setSingleLine(false)
-            maxLines = 3
-            background = roundedBg(Color.WHITE, 0xFFBDBDBD.toInt(), 10)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        body.addView(urlInput, matchWrap())
+    private fun pageBody(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        // Bottom padding clears the floating glass nav capsule.
+        setPadding(dp(16), dp(10), dp(16), dp(112))
+    }
 
-        val inputRow = LinearLayout(this).apply {
+    private fun selectTab(index: Int, animate: Boolean = true) {
+        if (!::pages.isInitialized) return
+        val dir = if (index >= currentTab) 1 else -1
+        pages.forEachIndexed { i, page ->
+            if (i == index) {
+                page.visibility = View.VISIBLE
+                if (animate && i != currentTab) {
+                    page.translationX = dir * dp(42).toFloat()
+                    page.animate().translationX(0f)
+                        .setDuration(380)
+                        .setInterpolator(OvershootInterpolator(0.9f))
+                        .start()
+                } else {
+                    page.translationX = 0f
+                }
+            } else {
+                page.visibility = View.GONE
+            }
+        }
+        currentTab = index
+        try {
+            liquidTabState.intValue = index
+        } catch (t: Throwable) { /* shell not up */ }
+        fallbackNavItems.forEachIndexed { i, item ->
+            val selected = i == index
+            item.setTextColor(if (selected) Color.WHITE else INK)
+            item.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            item.background = if (selected) roundedBg(INK, INK, 18) else null
+        }
+        if (index == 1) renderHistory()
+    }
+
+    private fun buildDownloadPage(): LinearLayout {
+        val body = pageBody()
+
+        // Clipboard banner (shown when an X link is detected).
+        clipboardBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBg(20, 0.78f)
+            setPadding(dp(16), dp(12), dp(16), dp(14))
+            visibility = View.GONE
+        }
+        clipboardBannerText = TextView(this).apply {
+            textSize = 14f
+            setTextColor(INK)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        clipboardBanner.addView(clipboardBannerText, matchWrap())
+        val bannerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
         }
-        val pasteButton = blackButton("粘贴", outline = true).apply {
-            setOnClickListener { pasteFromClipboard() }
+        bannerRow.addView(pillButton("一键解析", primary = true).apply {
+            setOnClickListener {
+                val text = pendingClipboardText ?: return@setOnClickListener
+                markClipboardHandled(text)
+                clipboardBanner.visibility = View.GONE
+                urlInput.setText(text)
+                startParse()
+            }
+        }, LinearLayout.LayoutParams(0, dp(44), 2f).apply { marginEnd = dp(10) })
+        bannerRow.addView(pillButton("忽略", primary = false).apply {
+            setOnClickListener {
+                pendingClipboardText?.let { markClipboardHandled(it) }
+                clipboardBanner.visibility = View.GONE
+            }
+        }, LinearLayout.LayoutParams(0, dp(44), 1f))
+        clipboardBanner.addView(bannerRow, matchWrap())
+        body.addView(clipboardBanner, matchWrap(bottomMargin = 12))
+
+        // Input card.
+        val inputCard = glassCard()
+        inputCard.addView(sectionTitle("帖子链接"), matchWrap())
+        inputCard.addView(subText(
+            "粘贴一条链接解析选画质；多行粘贴多条链接会进入批量队列逐个下载，失败自动跳过。"),
+            matchWrap(topMargin = 4))
+        urlInput = EditText(this).apply {
+            hint = "https://x.com/NASA/status/…\n批量时每行一条链接"
+            textSize = 15f
+            setTextColor(INK)
+            setHintTextColor(0xFF9AA3B2.toInt())
+            setSingleLine(false)
+            minLines = 2
+            maxLines = 6
+            gravity = Gravity.TOP
+            background = roundedBg(Color.argb(150, 255, 255, 255),
+                Color.argb(90, 20, 24, 36), 14)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable?) = updateParseButtonLabel()
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            })
         }
-        parseButton = blackButton("解析").apply {
+        inputCard.addView(urlInput, matchWrap(topMargin = 12))
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        inputRow.addView(pillButton("粘贴", primary = false).apply {
+            setOnClickListener { pasteFromClipboard() }
+        }, LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(10) })
+        parseButton = pillButton("解析", primary = true).apply {
             setOnClickListener { startParse() }
         }
-        inputRow.addView(pasteButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-            marginEnd = dp(10)
-        })
-        inputRow.addView(parseButton, LinearLayout.LayoutParams(0, dp(48), 2f))
-        body.addView(inputRow, matchWrap())
-
+        inputRow.addView(parseButton, LinearLayout.LayoutParams(0, dp(50), 2f))
+        inputCard.addView(inputRow, matchWrap())
         statusText = TextView(this).apply {
             text = "粘贴链接后点「解析」，也可以从 X App 分享到这里。"
-            setTextColor(0xFF424242.toInt())
+            setTextColor(0xFF3D4657.toInt())
             textSize = 14f
             setPadding(0, dp(14), 0, 0)
         }
-        body.addView(statusText, matchWrap())
-
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        inputCard.addView(statusText, matchWrap())
+        progressBar = ProgressBar(this, null,
+            android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList =
+                ColorStateList.valueOf(Color.argb(50, 20, 24, 36))
         }
-        body.addView(progressBar, matchWrap(topMargin = 10))
-
-        cancelButton = blackButton("取消下载", outline = true).apply {
+        inputCard.addView(progressBar, matchWrap(topMargin = 10))
+        cancelButton = pillButton("取消队列 / 下载", primary = false).apply {
             visibility = View.GONE
             setOnClickListener { cancelCurrent() }
         }
-        body.addView(cancelButton, matchWrap(topMargin = 10))
+        inputCard.addView(cancelButton, matchWrap(topMargin = 12))
+        body.addView(inputCard, matchWrap())
 
-        // ---- parse result ----
-        resultBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(16), 0, 0)
+        // Batch queue card.
+        queueCard = glassCard().apply { visibility = View.GONE }
+        val queueHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
+        queueHeader.addView(sectionTitle("下载队列"),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        queueHeader.addView(TextView(this).apply {
+            text = "清除已完成"
+            textSize = 13f
+            setTextColor(MUTED)
+            setPadding(dp(10), dp(6), dp(2), dp(6))
+            setOnClickListener {
+                if (busy) { toast("队列运行中，先取消再清除"); return@setOnClickListener }
+                queueItems.removeAll { it.done || it.failed }
+                renderQueue()
+            }
+        })
+        queueCard.addView(queueHeader, matchWrap())
+        queueSummary = subText("")
+        queueCard.addView(queueSummary, matchWrap(topMargin = 4))
+        queueBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        queueCard.addView(queueBox, matchWrap(topMargin = 6))
+        body.addView(queueCard, matchWrap(topMargin = 14))
+
+        // Parse result card.
+        resultBox = glassCard().apply { visibility = View.GONE }
         coverImage = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(0xFFEEEEEE.toInt())
+            setBackgroundColor(0xFFE8ECF5.toInt())
             visibility = View.GONE
         }
         resultBox.addView(coverImage, LinearLayout.LayoutParams(
@@ -259,13 +546,13 @@ class MainActivity : Activity() {
         authorText = TextView(this).apply {
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.BLACK)
+            setTextColor(INK)
             setPadding(0, dp(12), 0, 0)
         }
         resultBox.addView(authorText, matchWrap())
         tweetText = TextView(this).apply {
             textSize = 14f
-            setTextColor(0xFF424242.toInt())
+            setTextColor(0xFF3D4657.toInt())
             maxLines = 6
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(4), 0, 0)
@@ -273,63 +560,170 @@ class MainActivity : Activity() {
         resultBox.addView(tweetText, matchWrap())
         mediaBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         resultBox.addView(mediaBox, matchWrap(topMargin = 8))
-
         val dlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(14), 0, 0)
         }
-        downloadSelectedButton = blackButton("下载选中").apply {
+        downloadSelectedButton = pillButton("下载选中", primary = true).apply {
             setOnClickListener { startDownload(selectedOnly = true) }
         }
-        downloadAllButton = blackButton("下载全部", outline = true).apply {
+        downloadAllButton = pillButton("下载全部", primary = false).apply {
             setOnClickListener { startDownload(selectedOnly = false) }
         }
-        dlRow.addView(downloadSelectedButton, LinearLayout.LayoutParams(0, dp(50), 1f).apply {
-            marginEnd = dp(10)
-        })
+        dlRow.addView(downloadSelectedButton,
+            LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginEnd = dp(10) })
         dlRow.addView(downloadAllButton, LinearLayout.LayoutParams(0, dp(50), 1f))
         resultBox.addView(dlRow, matchWrap())
-        resultBox.addView(TextView(this).apply {
-            text = "GIF 在 X 上实际是 MP4，保存为 .mp4 文件。文件保存到相册 Movies/XDownloader。"
-            textSize = 12f
-            setTextColor(0xFF757575.toInt())
-            setPadding(0, dp(8), 0, 0)
-        }, matchWrap())
-        body.addView(resultBox, matchWrap())
-
-        // ---- history ----
-        val historyHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(24), 0, dp(6))
-        }
-        historyHeader.addView(TextView(this).apply {
-            text = "下载历史"
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.BLACK)
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        historyHeader.addView(TextView(this).apply {
-            text = "清空"
-            textSize = 14f
-            setTextColor(0xFF757575.toInt())
-            setPadding(dp(12), dp(6), dp(4), dp(6))
-            setOnClickListener { clearHistory() }
-        })
-        body.addView(historyHeader, matchWrap())
-        historyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(historyBox, matchWrap())
-
-        root.addView(ScrollView(this).apply { addView(body) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
+        resultBox.addView(subText(
+            "GIF 在 X 上实际是 MP4，保存为 .mp4。文件保存到相册 Movies/XDownloader。选过的画质会被记住。"),
+            matchWrap(topMargin = 8))
+        body.addView(resultBox, matchWrap(topMargin = 14))
+        return body
     }
 
-    private fun matchWrap(topMargin: Int = 0): LinearLayout.LayoutParams =
+    private fun buildHistoryPage(): LinearLayout {
+        val body = pageBody()
+        val card = glassCard()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(sectionTitle("下载历史"),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(TextView(this).apply {
+            text = "清空全部"
+            textSize = 14f
+            setTextColor(MUTED)
+            setPadding(dp(12), dp(6), dp(2), dp(6))
+            setOnClickListener { confirmClearHistory() }
+        })
+        card.addView(header, matchWrap())
+        historyCountText = subText("")
+        card.addView(historyCountText, matchWrap(topMargin = 4))
+        historyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(historyBox, matchWrap(topMargin = 6))
+        body.addView(card, matchWrap())
+        return body
+    }
+
+    private fun buildSettingsPage(): LinearLayout {
+        val body = pageBody()
+        val card = glassCard()
+        card.addView(sectionTitle("设置"), matchWrap())
+        card.addView(toggleRow(KEY_CLIPBOARD, "剪贴板自动识别",
+            "打开或回到前台时检测剪贴板里的 X 链接，提示一键解析", true),
+            matchWrap(topMargin = 8))
+        card.addView(toggleRow(KEY_HIGHEST, "最高画质优先",
+            "解析和批量下载默认选最高画质档位", true), matchWrap())
+        card.addView(toggleRow(KEY_REMEMBER, "记住画质选择",
+            "记住上次选的分辨率档位，下次自动选中最接近的一档", true), matchWrap())
+        card.addView(toggleRow(KEY_BATCH_ALL, "批量下载全部媒体",
+            "批量队列里下载帖子（含引用帖子）的全部视频/GIF；关掉则每条只下第一个", true),
+            matchWrap())
+        card.addView(toggleRow(KEY_FALLBACK, "备用引擎自动降级",
+            "主解析失败时自动用内置 yt-dlp 重试（仅公开帖子）", true), matchWrap())
+        body.addView(card, matchWrap())
+
+        val about = glassCard()
+        about.addView(sectionTitle("关于"), matchWrap())
+        glassStatusText = subText("")
+        about.addView(glassStatusText, matchWrap(topMargin = 8))
+        engineStatusText = subText("备用引擎：初始化中…")
+        about.addView(engineStatusText, matchWrap(topMargin = 6))
+        about.addView(subText(
+            "版本 2.0（versionCode 2）· 包名 com.dayue.xdownloader\n" +
+                "仅支持公开帖子，不登录、不使用 Cookie。\n" +
+                "保存位置：相册 Movies/XDownloader。国内使用需代理/VPN（走系统网络）。"),
+            matchWrap(topMargin = 6))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        row.addView(pillButton("清空下载历史", primary = false).apply {
+            setOnClickListener { confirmClearHistory() }
+        }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginEnd = dp(10) })
+        row.addView(pillButton("清除画质记忆", primary = false).apply {
+            setOnClickListener {
+                settings().edit().remove(KEY_QUALITY_HEIGHT).apply()
+                setPrefBool(KEY_HIGHEST, true)
+                toast("画质记忆已清除，恢复最高画质优先")
+            }
+        }, LinearLayout.LayoutParams(0, dp(46), 1f))
+        about.addView(row, matchWrap())
+        body.addView(about, matchWrap(topMargin = 14))
+        return body
+    }
+
+    private fun toggleRow(key: String, title: String, desc: String, def: Boolean): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply {
+            text = title
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(INK)
+        })
+        texts.addView(subText(desc), matchWrap(topMargin = 2))
+        row.addView(texts, LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val host = LiquidToggleHostView(this).apply {
+            setCheckedSilent(prefBool(key, def))
+            onCheckedChange = { checked ->
+                settings().edit().putBoolean(key, checked).apply()
+                if (key == KEY_CLIPBOARD && !checked) {
+                    clipboardBanner.visibility = View.GONE
+                }
+            }
+        }
+        settingHosts[key] = host
+        row.addView(host)
+        return row
+    }
+
+    // ---------------------------------------------------------- UI helpers
+
+    private fun matchWrap(topMargin: Int = 0, bottomMargin: Int = 0):
+        LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { this.topMargin = dp(topMargin) }
+        ).apply {
+            this.topMargin = dp(topMargin)
+            this.bottomMargin = dp(bottomMargin)
+        }
+
+    /** Translucent white glass fill + bright rim, over the colour glow. */
+    private fun glassBg(radiusDp: Int, alpha: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.argb((alpha * 255).toInt(), 255, 255, 255))
+            setStroke(dp(1), Color.argb(200, 255, 255, 255))
+        }
+
+    private fun glassCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = glassBg(22, 0.66f)
+        setPadding(dp(16), dp(16), dp(16), dp(16))
+        elevation = dp(3).toFloat()
+    }
+
+    private fun sectionTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 16f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(INK)
+    }
+
+    private fun subText(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 13f
+        setTextColor(MUTED)
+    }
 
     private fun roundedBg(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable =
         GradientDrawable().apply {
@@ -339,19 +733,35 @@ class MainActivity : Activity() {
             setStroke(dp(1), stroke)
         }
 
-    private fun blackButton(text: String, outline: Boolean = false): Button =
+    private fun pillButton(text: String, primary: Boolean): Button =
         Button(this).apply {
             this.text = text
-            textSize = 16f
+            textSize = 15f
             isAllCaps = false
-            if (outline) {
-                setTextColor(Color.BLACK)
-                background = roundedBg(Color.WHITE, Color.BLACK, 10)
-            } else {
+            stateListAnimator = null
+            if (primary) {
                 setTextColor(Color.WHITE)
-                background = roundedBg(Color.BLACK, Color.BLACK, 10)
+                background = roundedBg(INK, INK, 16)
+            } else {
+                setTextColor(INK)
+                background = glassBg(16, 0.72f)
             }
+            pressAnim(this)
         }
+
+    /** Springy press squash; never consumes the click. */
+    private fun pressAnim(view: View) {
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN ->
+                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(320)
+                        .setInterpolator(OvershootInterpolator(2.2f)).start()
+            }
+            false
+        }
+    }
 
     private fun setStatus(msg: String) {
         statusText.text = msg
@@ -360,17 +770,10 @@ class MainActivity : Activity() {
     private fun toast(msg: String) =
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
-    private fun pasteFromClipboard() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = cm.primaryClip
-        val text = if (clip != null && clip.itemCount > 0)
-            clip.getItemAt(0).coerceToText(this)?.toString() else null
-        if (text.isNullOrBlank()) {
-            toast("剪贴板是空的")
-        } else {
-            urlInput.setText(text.trim())
-            startParse()
-        }
+    private fun updateParseButtonLabel() {
+        if (!::parseButton.isInitialized || !::urlInput.isInitialized) return
+        val n = extractLinks(urlInput.text.toString()).size
+        parseButton.text = if (n > 1) "批量下载（$n 条）" else "解析"
     }
 
     private fun setBusy(b: Boolean, showCancel: Boolean = false) {
@@ -382,6 +785,81 @@ class MainActivity : Activity() {
         if (!b) progressBar.visibility = View.GONE
     }
 
+    // ---------------------------------------------------------- clipboard
+
+    private fun clipboardText(): String? {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = cm.primaryClip
+            if (clip != null && clip.itemCount > 0)
+                clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
+            else null
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun pasteFromClipboard() {
+        val text = clipboardText()
+        if (text.isNullOrBlank()) {
+            toast("剪贴板是空的")
+        } else {
+            markClipboardHandled(text)
+            clipboardBanner.visibility = View.GONE
+            urlInput.setText(text)
+            startParse()
+        }
+    }
+
+    private fun markClipboardHandled(text: String) {
+        settings().edit().putInt(KEY_LAST_CLIP, text.hashCode()).apply()
+    }
+
+    private fun checkClipboard() {
+        if (!clipboardAuto || busy) return
+        if (!::clipboardBanner.isInitialized) return
+        val text = clipboardText() ?: return
+        if (text.isEmpty() || !looksLikeXLink(text)) return
+        if (text.hashCode() == settings().getInt(KEY_LAST_CLIP, 0)) return
+        if (text == urlInput.text.toString().trim()) return
+        pendingClipboardText = text
+        val links = extractLinks(text)
+        clipboardBannerText.text =
+            if (links.size > 1) "检测到剪贴板里有 ${links.size} 条 X 链接，要批量下载吗？"
+            else "检测到剪贴板里的 X 链接：${links.firstOrNull() ?: text}"
+        if (clipboardBanner.visibility != View.VISIBLE) {
+            clipboardBanner.visibility = View.VISIBLE
+            clipboardBanner.alpha = 0f
+            clipboardBanner.translationY = -dp(14).toFloat()
+            clipboardBanner.animate().alpha(1f).translationY(0f)
+                .setDuration(420)
+                .setInterpolator(OvershootInterpolator(1.4f)).start()
+        }
+    }
+
+    private fun looksLikeXLink(text: String): Boolean {
+        val t = text.lowercase(Locale.ROOT)
+        return t.contains("x.com/") || t.contains("twitter.com/") ||
+            t.contains("t.co/")
+    }
+
+    /**
+     * All post links in [input]: every http(s) URL (share text may wrap
+     * them), de-duplicated in order; bare numeric ids per line count too.
+     */
+    private fun extractLinks(input: String): List<String> {
+        val out = LinkedHashSet<String>()
+        Regex("""https?://[^\s<>"'，。；、）】]+""").findAll(input).forEach { m ->
+            out += m.value.trimEnd(')', ']', '}', '.', ',', '。', '，')
+        }
+        if (out.isEmpty()) {
+            input.lines().map { it.trim() }
+                .filter { it.matches(Regex("""\d{5,}""")) }
+                .forEach { out += it }
+        }
+        return out.toList()
+    }
+
     // ------------------------------------------------------------- engine
 
     /** yt-dlp fallback engine; init in background so parsing isn't blocked. */
@@ -391,8 +869,14 @@ class MainActivity : Activity() {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
                 engineReady = true
+                runOnUiThread {
+                    engineStatusText.text = "备用引擎：yt-dlp 已就绪"
+                }
             } catch (e: Exception) {
                 engineFailed = true
+                runOnUiThread {
+                    engineStatusText.text = "备用引擎：初始化失败（主解析不受影响）"
+                }
             }
         }.start()
     }
@@ -404,6 +888,11 @@ class MainActivity : Activity() {
         val input = urlInput.text.toString().trim()
         if (input.isEmpty()) {
             toast("先粘贴 X 帖子链接")
+            return
+        }
+        val links = extractLinks(input)
+        if (links.size > 1) {
+            startBatch(links)
             return
         }
         cancelRequested.set(false)
@@ -428,16 +917,16 @@ class MainActivity : Activity() {
                     setBusy(false)
                 }
             } catch (e: ParseException) {
-                when (e.kind) {
-                    ParseException.Kind.INVALID,
-                    ParseException.Kind.PRIVATE -> runOnUiThread {
-                        setStatus(e.message ?: "解析失败")
-                        setBusy(false)
-                    }
+                when {
+                    e.kind == ParseException.Kind.INVALID ||
+                        e.kind == ParseException.Kind.PRIVATE || !fallbackEnabled ->
+                        runOnUiThread {
+                            setStatus(e.message ?: "解析失败")
+                            setBusy(false)
+                        }
                     else -> {
-                        // 403 / network / no media: try the yt-dlp fallback.
                         runOnUiThread { setStatus("解析失败，正在尝试备用引擎…") }
-                        fallbackDownload(e)
+                        fallbackDownloadSingle(e)
                     }
                 }
             } catch (e: Exception) {
@@ -454,11 +943,8 @@ class MainActivity : Activity() {
      * t.co short links are resolved by following the redirect manually.
      */
     private fun extractTweetId(input: String): String? {
-        // 1) status URL anywhere in the text (share text often wraps it)
         Regex("""(?:status|statuses)/(\d+)""").find(input)?.let { return it.groupValues[1] }
-        // 2) bare numeric id
-        if (input.matches(Regex("""\d{5,}"""))) return input
-        // 3) any URL (t.co etc.): follow redirects and look again
+        if (input.trim().matches(Regex("""\d{5,}"""))) return input.trim()
         val url = Regex("""https?://\S+""").find(input)?.value?.trimEnd(')', ']', '。', '，')
             ?: return null
         var current = url
@@ -482,6 +968,7 @@ class MainActivity : Activity() {
                     return null
                 }
             } catch (e: Exception) {
+                if (cancelRequested.get()) throw CanceledSignal()
                 throw ParseException("网络失败：无法打开短链接（国内需开代理/VPN，App 走系统网络）",
                     ParseException.Kind.NETWORK)
             } finally {
@@ -546,6 +1033,7 @@ class MainActivity : Activity() {
         } catch (e: ParseException) {
             throw e
         } catch (e: Exception) {
+            if (cancelRequested.get()) throw CanceledSignal()
             throw ParseException("网络失败：${e.message ?: "连接超时"}（国内需开代理/VPN，App 走系统网络）",
                 ParseException.Kind.NETWORK)
         } finally {
@@ -590,11 +1078,68 @@ class MainActivity : Activity() {
         return out
     }
 
+    // ------------------------------------------------------- quality memory
+
+    /** Apply 最高画质优先 / 记住画质选择 to a freshly parsed media item. */
+    private fun applyQualityMemory(item: MediaItem) {
+        item.selectedChip = preferredChipIndex(item)
+    }
+
+    /** -1 = 最高；otherwise the variant closest to the remembered height. */
+    private fun preferredChipIndex(item: MediaItem): Int {
+        if (highestFirst || !rememberQuality) return -1
+        val savedHeight = settings().getInt(KEY_QUALITY_HEIGHT, 0)
+        if (savedHeight <= 0) return -1
+        var best = -1
+        var bestDiff = Int.MAX_VALUE
+        item.variants.forEachIndexed { i, v ->
+            if (v.height > 0) {
+                val diff = kotlin.math.abs(v.height - savedHeight)
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    best = i
+                }
+            }
+        }
+        return best
+    }
+
+    private fun preferredVariant(item: MediaItem): Variant {
+        val idx = preferredChipIndex(item)
+        return if (idx < 0) item.variants.first() else item.variants[idx]
+    }
+
+    /** User picked a quality chip: remember it and keep settings in sync. */
+    private fun onQualityChipPicked(item: MediaItem, chipIndex: Int) {
+        item.selectedChip = chipIndex - 1
+        if (chipIndex == 0) {
+            setPrefBool(KEY_HIGHEST, true)
+            if (rememberQuality) {
+                settings().edit().putInt(KEY_QUALITY_HEIGHT, 0).apply()
+            }
+        } else if (rememberQuality) {
+            val v = item.variants[chipIndex - 1]
+            if (v.height > 0) {
+                settings().edit().putInt(KEY_QUALITY_HEIGHT, v.height).apply()
+            }
+            setPrefBool(KEY_HIGHEST, false)
+        }
+    }
+
     // ------------------------------------------------------ result render
 
     private fun showTweet(tweet: TweetInfo) {
         currentTweet = tweet
+        tweet.media.forEach { applyQualityMemory(it) }
+        val wasHidden = resultBox.visibility != View.VISIBLE
         resultBox.visibility = View.VISIBLE
+        if (wasHidden) {
+            resultBox.alpha = 0f
+            resultBox.translationY = dp(26).toFloat()
+            resultBox.animate().alpha(1f).translationY(0f)
+                .setDuration(460)
+                .setInterpolator(OvershootInterpolator(1.1f)).start()
+        }
         authorText.text = if (tweet.name.isNotEmpty())
             "${tweet.name}  @${tweet.handle}" else "@${tweet.handle}"
         tweetText.text = tweet.text
@@ -610,7 +1155,7 @@ class MainActivity : Activity() {
     private fun mediaRow(index: Int, item: MediaItem): View {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(0xFFFAFAFA.toInt(), 0xFFE0E0E0.toInt(), 10)
+            background = glassBg(16, 0.55f)
             setPadding(dp(12), dp(10), dp(12), dp(12))
         }
         val titleRow = LinearLayout(this).apply {
@@ -619,6 +1164,7 @@ class MainActivity : Activity() {
         }
         val check = CheckBox(this).apply {
             isChecked = item.checked
+            buttonTintList = ColorStateList.valueOf(ACCENT)
             setOnCheckedChangeListener { _, isChecked -> item.checked = isChecked }
         }
         titleRow.addView(check)
@@ -629,7 +1175,7 @@ class MainActivity : Activity() {
             text = "$kind ${index + 1}$dur$quotedTag"
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.BLACK)
+            setTextColor(INK)
         })
         box.addView(titleRow)
 
@@ -639,9 +1185,11 @@ class MainActivity : Activity() {
         fun refreshChips() {
             chips.forEachIndexed { ci, chip ->
                 val selected = (ci - 1) == item.selectedChip
-                chip.setTextColor(if (selected) Color.WHITE else Color.BLACK)
-                chip.background = roundedBg(
-                    if (selected) Color.BLACK else Color.WHITE, Color.BLACK, 16)
+                chip.setTextColor(if (selected) Color.WHITE else INK)
+                chip.typeface =
+                    if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                chip.background = if (selected) roundedBg(INK, INK, 16)
+                    else glassBg(16, 0.7f)
             }
         }
         val labels = listOf("最高") + item.variants.map { it.label }
@@ -649,10 +1197,15 @@ class MainActivity : Activity() {
             val chip = TextView(this).apply {
                 text = label
                 textSize = 13f
-                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
                 setOnClickListener {
-                    item.selectedChip = ci - 1
+                    onQualityChipPicked(item, ci)
                     refreshChips()
+                    animate().scaleX(1.08f).scaleY(1.08f).setDuration(110)
+                        .withEndAction {
+                            animate().scaleX(1f).scaleY(1f).setDuration(300)
+                                .setInterpolator(OvershootInterpolator(2.4f)).start()
+                        }.start()
                 }
             }
             chips += chip
@@ -758,10 +1311,189 @@ class MainActivity : Activity() {
         }
     }
 
+    // -------------------------------------------------------- batch queue
+
+    /**
+     * Batch mode: parse + download each link sequentially on the single
+     * executor. A failed link is marked and skipped; the queue keeps
+     * going. Cancel stops the current transfer and the rest of the queue.
+     */
+    private fun startBatch(links: List<String>) {
+        if (busy) {
+            toast("正在下载，等当前队列结束或先取消")
+            return
+        }
+        queueItems.clear()
+        links.forEach { queueItems += QueueItem(it) }
+        cancelRequested.set(false)
+        setBusy(true, showCancel = true)
+        progressBar.visibility = View.VISIBLE
+        progressBar.progress = 0
+        resultBox.visibility = View.GONE
+        renderQueue()
+        setStatus("批量队列：共 ${links.size} 条，逐个解析下载，失败自动跳过。")
+        executor.execute {
+            var okLinks = 0
+            var failLinks = 0
+            var files = 0
+            for ((qi, item) in queueItems.withIndex()) {
+                if (cancelRequested.get()) {
+                    item.state = "已取消"
+                    item.failed = true
+                    continue
+                }
+                val prefix = "[${qi + 1}/${queueItems.size}] "
+                try {
+                    updateQueueItem(item, "解析中", "")
+                    val id = extractTweetId(item.link)
+                        ?: throw ParseException("链接无效", ParseException.Kind.INVALID)
+                    val tweet = try {
+                        fetchTweet(id)
+                    } catch (e: ParseException) {
+                        if (e.kind == ParseException.Kind.PRIVATE || !fallbackEnabled) throw e
+                        updateQueueItem(item, "备用引擎下载中", e.message ?: "")
+                        val name = fallbackDownloadSync(id, null, prefix)
+                        item.done = true
+                        updateQueueItem(item, "完成", name)
+                        okLinks++; files++
+                        continue
+                    }
+                    if (tweet.media.isEmpty()) {
+                        if (!fallbackEnabled) {
+                            throw ParseException("该帖子没有视频",
+                                ParseException.Kind.NO_MEDIA)
+                        }
+                        updateQueueItem(item, "备用引擎下载中", "主解析无媒体")
+                        val name = fallbackDownloadSync(id, tweet.handle, prefix)
+                        item.done = true
+                        updateQueueItem(item, "完成", name)
+                        okLinks++; files++
+                        continue
+                    }
+                    val media = if (batchAllMedia) tweet.media
+                        else tweet.media.take(1)
+                    var saved = 0
+                    var lastError: String? = null
+                    for ((mi, mediaItem) in media.withIndex()) {
+                        if (cancelRequested.get()) throw CanceledSignal()
+                        val variant = preferredVariant(mediaItem)
+                        val fileName = sanitizeFileName(
+                            "@${tweet.handle}_${tweet.id}_${mi + 1}_${variant.qualityTag}.mp4")
+                        updateQueueItem(item, "下载中 ${mi + 1}/${media.size}",
+                            "@${tweet.handle} · ${variant.label}")
+                        try {
+                            val tmp = File(tempDir(), fileName)
+                            downloadDirect(variant.url, tmp, mi + 1, media.size, prefix)
+                            publishToGallery(tmp, fileName)
+                            addHistory(tweet.handle, tweet.id, fileName, variant.label)
+                            saved++; files++
+                        } catch (e: CanceledSignal) {
+                            throw e
+                        } catch (e: Exception) {
+                            lastError = e.message ?: "网络错误"
+                        }
+                    }
+                    if (saved > 0) {
+                        item.done = true
+                        updateQueueItem(item, "完成",
+                            "@${tweet.handle} · 保存 $saved 个文件" +
+                                if (lastError != null) "（部分失败：$lastError）" else "")
+                        okLinks++
+                    } else {
+                        item.failed = true
+                        updateQueueItem(item, "失败", lastError ?: "下载失败")
+                        failLinks++
+                    }
+                } catch (e: CanceledSignal) {
+                    item.state = "已取消"
+                    item.failed = true
+                    runOnUiThread { renderQueue() }
+                    // Remaining items are marked cancelled by the loop head.
+                } catch (e: ParseException) {
+                    item.failed = true
+                    updateQueueItem(item, "失败", e.message ?: "解析失败")
+                    failLinks++
+                } catch (e: Exception) {
+                    if (cancelRequested.get()) {
+                        item.state = "已取消"
+                        item.failed = true
+                        runOnUiThread { renderQueue() }
+                    } else {
+                        item.failed = true
+                        updateQueueItem(item, "失败", e.message ?: "下载失败")
+                        failLinks++
+                    }
+                }
+            }
+            runOnUiThread {
+                setStatus(when {
+                    cancelRequested.get() ->
+                        "队列已取消：完成 $okLinks 条（$files 个文件），失败 $failLinks 条。"
+                    failLinks == 0 ->
+                        "批量完成：$okLinks 条全部成功，共 $files 个文件，已保存到 Movies/XDownloader。"
+                    else ->
+                        "批量结束：成功 $okLinks 条（$files 个文件），失败 $failLinks 条（已跳过，看队列里的原因）。"
+                })
+                setBusy(false)
+                renderQueue()
+                renderHistory()
+            }
+        }
+    }
+
+    private fun updateQueueItem(item: QueueItem, state: String, detail: String) {
+        item.state = state
+        item.detail = detail
+        runOnUiThread { renderQueue() }
+    }
+
+    private fun renderQueue() {
+        if (!::queueCard.isInitialized) return
+        queueCard.visibility = if (queueItems.isEmpty()) View.GONE else View.VISIBLE
+        if (queueItems.isEmpty()) return
+        val done = queueItems.count { it.done }
+        val failed = queueItems.count { it.failed }
+        val waiting = queueItems.size - done - failed
+        queueSummary.text =
+            "共 ${queueItems.size} 条 · 完成 $done · 失败/取消 $failed · 待处理 $waiting" +
+                if (busy) " · 顺序执行中" else ""
+        queueBox.removeAllViews()
+        queueItems.forEachIndexed { i, item ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = glassBg(14, 0.55f)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+            }
+            val stateColor = when {
+                item.done -> 0xFF1B8C4A.toInt()
+                item.failed -> 0xFFC62828.toInt()
+                item.state == "等待中" -> MUTED
+                else -> ACCENT
+            }
+            row.addView(TextView(this).apply {
+                text = "${i + 1}. ${item.state}" +
+                    if (item.detail.isNotEmpty()) " · ${item.detail}" else ""
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(stateColor)
+            })
+            row.addView(TextView(this).apply {
+                text = item.link
+                textSize = 12f
+                setTextColor(MUTED)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+            }, matchWrap(topMargin = 2))
+            queueBox.addView(row, matchWrap(topMargin = 8))
+        }
+    }
+
     private class CanceledSignal : Exception()
 
     /** Direct MP4 download with progress / speed / ETA. */
-    private fun downloadDirect(url: String, outFile: File, index: Int, total: Int) {
+    private fun downloadDirect(
+        url: String, outFile: File, index: Int, total: Int, prefix: String = ""
+    ) {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 30_000
@@ -794,6 +1526,7 @@ class MainActivity : Activity() {
                             val eta = if (totalBytes > 0 && speed > 0)
                                 ((totalBytes - downloaded) / speed).toLong() else -1
                             val msg = buildString {
+                                append(prefix)
                                 append("正在下载 $index/$total")
                                 if (totalBytes > 0) append(" · $pct%")
                                 append(" · ").append(formatBytes(downloaded))
@@ -840,11 +1573,8 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------- yt-dlp fallback
 
-    /**
-     * Runs on the executor thread when syndication parsing fails
-     * (403 / network / no media). Downloads best mp4 via embedded yt-dlp.
-     */
-    private fun fallbackDownload(cause: ParseException) {
+    /** Single-link fallback wrapper (v1 behaviour: auto-download). */
+    private fun fallbackDownloadSingle(cause: ParseException) {
         val id = currentTweetId
         if (id == null) {
             runOnUiThread {
@@ -859,54 +1589,14 @@ class MainActivity : Activity() {
             progressBar.progress = 0
         }
         try {
-            // Wait briefly for engine init (first run extracts Python/FFmpeg).
-            val deadline = System.currentTimeMillis() + 90_000
-            while (!engineReady && !engineFailed &&
-                System.currentTimeMillis() < deadline && !cancelRequested.get()) {
-                Thread.sleep(300)
-            }
-            if (cancelRequested.get()) throw CanceledSignal()
-            if (!engineReady) throw Exception("备用引擎初始化失败")
-
-            val outDir = File(tempDir(), "ytdlp-$id").apply {
-                deleteRecursively(); mkdirs()
-            }
-            val request = YoutubeDLRequest("https://x.com/i/status/$id")
-            request.addOption("--no-playlist")
-            request.addOption("--no-mtime")
-            request.addOption("-f", "best[ext=mp4]/best")
-            request.addOption("-o", File(outDir, "%(id)s.%(ext)s").absolutePath)
-            YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
-                runOnUiThread {
-                    progressBar.progress = progress.toInt().coerceIn(0, 100)
-                    setStatus("备用引擎下载中 · ${"%.1f".format(progress)}%" +
-                        if (eta > 0) " · 剩余 ${eta}秒" else "")
-                }
-            }
-            if (cancelRequested.get()) throw CanceledSignal()
-            val file = outDir.listFiles()
-                ?.filter { it.isFile && it.length() > 0 }
-                ?.maxByOrNull { it.length() }
-                ?: throw Exception("备用引擎没有下载到文件")
-            val handle = currentTweet?.handle?.ifEmpty { null } ?: "x"
-            val fileName = sanitizeFileName("@${handle}_${id}_1_best.mp4")
-            val renamed = File(tempDir(), fileName)
-            file.copyTo(renamed, overwrite = true)
-            outDir.deleteRecursively()
-            val where = publishToGallery(renamed, fileName)
-            addHistory(handle, id, fileName, "备用引擎·最高")
+            val fileName = fallbackDownloadSync(
+                id, currentTweet?.handle?.ifEmpty { null }, "")
             runOnUiThread {
-                setStatus("已通过备用引擎保存 $fileName" +
-                    (if (where != null) "（$where）" else "（应用目录）"))
+                setStatus("已通过备用引擎保存 $fileName（Movies/XDownloader）")
                 setBusy(false)
                 renderHistory()
             }
         } catch (e: CanceledSignal) {
-            runOnUiThread {
-                setStatus("已取消下载。")
-                setBusy(false)
-            }
-        } catch (e: YoutubeDL.CanceledException) {
             runOnUiThread {
                 setStatus("已取消下载。")
                 setBusy(false)
@@ -923,6 +1613,53 @@ class MainActivity : Activity() {
                 setBusy(false)
             }
         }
+    }
+
+    /**
+     * Download best mp4 via embedded yt-dlp. Runs on the executor thread.
+     * Returns the saved file name; throws on failure / cancellation.
+     */
+    private fun fallbackDownloadSync(id: String, handleHint: String?, prefix: String): String {
+        val deadline = System.currentTimeMillis() + 90_000
+        while (!engineReady && !engineFailed &&
+            System.currentTimeMillis() < deadline && !cancelRequested.get()) {
+            Thread.sleep(300)
+        }
+        if (cancelRequested.get()) throw CanceledSignal()
+        if (!engineReady) throw Exception("备用引擎初始化失败")
+
+        val outDir = File(tempDir(), "ytdlp-$id").apply {
+            deleteRecursively(); mkdirs()
+        }
+        val request = YoutubeDLRequest("https://x.com/i/status/$id")
+        request.addOption("--no-playlist")
+        request.addOption("--no-mtime")
+        request.addOption("-f", "best[ext=mp4]/best")
+        request.addOption("-o", File(outDir, "%(id)s.%(ext)s").absolutePath)
+        try {
+            YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
+                runOnUiThread {
+                    progressBar.progress = progress.toInt().coerceIn(0, 100)
+                    setStatus(prefix + "备用引擎下载中 · ${"%.1f".format(progress)}%" +
+                        if (eta > 0) " · 剩余 ${eta}秒" else "")
+                }
+            }
+        } catch (e: YoutubeDL.CanceledException) {
+            throw CanceledSignal()
+        }
+        if (cancelRequested.get()) throw CanceledSignal()
+        val file = outDir.listFiles()
+            ?.filter { it.isFile && it.length() > 0 }
+            ?.maxByOrNull { it.length() }
+            ?: throw Exception("备用引擎没有下载到文件")
+        val handle = handleHint?.ifEmpty { null } ?: "x"
+        val fileName = sanitizeFileName("@${handle}_${id}_1_best.mp4")
+        val renamed = File(tempDir(), fileName)
+        file.copyTo(renamed, overwrite = true)
+        outDir.deleteRecursively()
+        publishToGallery(renamed, fileName)
+        addHistory(handle, id, fileName, "备用引擎·最高")
+        return fileName
     }
 
     private fun cancelCurrent() {
@@ -1026,9 +1763,15 @@ class MainActivity : Activity() {
 
     private fun historyPrefs() = getSharedPreferences("history", Context.MODE_PRIVATE)
 
+    private fun readHistory(): JSONArray = try {
+        JSONArray(historyPrefs().getString("items", "[]"))
+    } catch (e: Exception) {
+        JSONArray()
+    }
+
     private fun addHistory(handle: String, id: String, fileName: String, quality: String) {
         try {
-            val arr = JSONArray(historyPrefs().getString("items", "[]"))
+            val arr = readHistory()
             val entry = JSONObject().apply {
                 put("t", System.currentTimeMillis())
                 put("handle", handle)
@@ -1037,62 +1780,127 @@ class MainActivity : Activity() {
                 put("quality", quality)
             }
             val out = JSONArray().put(entry)
-            for (i in 0 until minOf(arr.length(), 49)) out.put(arr.get(i))
+            for (i in 0 until minOf(arr.length(), 99)) out.put(arr.get(i))
             historyPrefs().edit().putString("items", out.toString()).apply()
         } catch (e: Exception) {
             // History is best-effort.
         }
     }
 
-    private fun clearHistory() {
-        historyPrefs().edit().remove("items").apply()
+    private fun historyLink(handle: String, id: String): String =
+        if (handle.isNotEmpty() && handle != "x") "https://x.com/$handle/status/$id"
+        else "https://x.com/i/status/$id"
+
+    private fun copyLink(link: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("X帖子链接", link))
+        markClipboardHandled(link)
+        toast("已复制原帖链接")
+    }
+
+    private fun deleteHistoryAt(index: Int) {
+        val arr = readHistory()
+        if (index !in 0 until arr.length()) return
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            if (i != index) out.put(arr.get(i))
+        }
+        historyPrefs().edit().putString("items", out.toString()).apply()
         renderHistory()
-        toast("历史已清空")
+        toast("已删除这条历史")
+    }
+
+    private fun confirmClearHistory() {
+        if (readHistory().length() == 0) {
+            toast("历史已经是空的")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("清空下载历史？")
+            .setMessage("只清除记录，不会删除已下载到相册的文件。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("清空") { _, _ ->
+                historyPrefs().edit().remove("items").apply()
+                renderHistory()
+                toast("历史已清空")
+            }
+            .show()
     }
 
     private fun renderHistory() {
+        if (!::historyBox.isInitialized) return
         historyBox.removeAllViews()
-        val arr = try {
-            JSONArray(historyPrefs().getString("items", "[]"))
-        } catch (e: Exception) {
-            JSONArray()
-        }
-        if (arr.length() == 0) {
-            historyBox.addView(TextView(this).apply {
-                text = "暂无记录。下载成功后会显示在这里，点一条可复制原帖链接。"
-                textSize = 13f
-                setTextColor(0xFF757575.toInt())
-            }, matchWrap())
-            return
-        }
+        val arr = readHistory()
+        historyCountText.text =
+            if (arr.length() == 0) "暂无记录。下载成功后会显示在这里。"
+            else "共 ${arr.length()} 条 · 可重新下载、复制链接或删除单条"
         val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
         for (i in 0 until arr.length()) {
             val e = arr.optJSONObject(i) ?: continue
             val handle = e.optString("handle")
             val id = e.optString("id")
-            val row = TextView(this).apply {
-                text = "@$handle · ${e.optString("quality")} · " +
-                    "${fmt.format(Date(e.optLong("t")))}\n${e.optString("file")}"
-                textSize = 13f
-                setTextColor(0xFF212121.toInt())
-                background = roundedBg(0xFFFAFAFA.toInt(), 0xFFE0E0E0.toInt(), 8)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                setOnClickListener {
-                    val link = if (handle.isNotEmpty() && handle != "x")
-                        "https://x.com/$handle/status/$id"
-                    else "https://x.com/i/status/$id"
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("X帖子链接", link))
-                    toast("已复制原帖链接")
-                }
+            val link = historyLink(handle, id)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = glassBg(16, 0.55f)
+                setPadding(dp(14), dp(11), dp(14), dp(12))
             }
-            historyBox.addView(row, matchWrap(topMargin = 8))
+            row.addView(TextView(this).apply {
+                text = "@$handle · ${e.optString("quality")} · " +
+                    fmt.format(Date(e.optLong("t")))
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(INK)
+            })
+            row.addView(TextView(this).apply {
+                text = e.optString("file")
+                textSize = 12f
+                setTextColor(MUTED)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+            }, matchWrap(topMargin = 3))
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(10), 0, 0)
+            }
+            actions.addView(smallButton("重新下载", primary = true).apply {
+                setOnClickListener {
+                    if (busy) {
+                        toast("正在下载，等当前队列结束或先取消")
+                        return@setOnClickListener
+                    }
+                    selectTab(0)
+                    urlInput.setText(link)
+                    startBatch(listOf(link))
+                }
+            }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
+            actions.addView(smallButton("复制链接", primary = false).apply {
+                setOnClickListener { copyLink(link) }
+            }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
+            actions.addView(smallButton("删除", primary = false).apply {
+                setOnClickListener { deleteHistoryAt(i) }
+            }, LinearLayout.LayoutParams(0, dp(40), 1f))
+            row.addView(actions, matchWrap())
+            historyBox.addView(row, matchWrap(topMargin = 10))
         }
     }
+
+    private fun smallButton(text: String, primary: Boolean): Button =
+        pillButton(text, primary).apply { textSize = 13f }
 
     companion object {
         private const val UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private val INK = Color.parseColor("#141824")
+        private val MUTED = Color.parseColor("#6B7280")
+        private val ACCENT = Color.parseColor("#0088FF")
+        private const val KEY_CLIPBOARD = "clipboard_auto"
+        private const val KEY_HIGHEST = "highest_first"
+        private const val KEY_REMEMBER = "remember_quality"
+        private const val KEY_BATCH_ALL = "batch_all_media"
+        private const val KEY_FALLBACK = "fallback_enabled"
+        private const val KEY_QUALITY_HEIGHT = "quality_height"
+        private const val KEY_LAST_CLIP = "last_clip_hash"
     }
 }
