@@ -139,8 +139,8 @@ EXTRA_PKGS="$(cat "$WORK/aarx/packages.txt"):com.yausername.youtubedl_android:co
   --extra-packages "$EXTRA_PKGS" \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
-  --version-code 2 \
-  --version-name 2.0 \
+  --version-code 3 \
+  --version-name 2.0.1 \
   "${RES_ZIPS[@]}"
 
 find "$WORK/gen" -name '*.java' > "$WORK/r-sources.txt"
@@ -202,6 +202,9 @@ if [ ! -s "$KEYSTORE" ]; then
 fi
 echo "Signing with: $KEYSTORE"
 "$BT/apksigner" sign \
+  --v1-signing-enabled true \
+  --v2-signing-enabled true \
+  --v3-signing-enabled true \
   --ks "$KEYSTORE" \
   --ks-pass pass:android --key-pass pass:android \
   --out "$WORK/XDownloader-debug.apk" \

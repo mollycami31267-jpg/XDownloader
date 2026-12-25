@@ -1,7 +1,7 @@
 # X下载器 (XDownloader)
 
 把 X（Twitter）公开帖子里的视频 / GIF 下载到手机相册的安卓小工具。
-包名 `com.dayue.xdownloader`，版本 2.0（versionCode 2），仅 arm64-v8a，Android 8.0+（minSdk 26）。
+包名 `com.dayue.xdownloader`，版本 2.0.1（versionCode 3），仅 arm64-v8a，Android 8.0+（minSdk 26）。
 
 ## 下载
 
@@ -61,6 +61,8 @@ APK 在 [Releases](https://github.com/mollycami31267-jpg/XDownloader/releases/la
   （与 v1.0 同签名，可覆盖升级）。
 
 ## 版本日志
+
+- **v2.0.1**（versionCode 3）：安装修复版。v2.0 在部分荣耀机型经 MT 管理器安装时提示「该安装包未包含任何证书」（v2.0 仅 v2/v3 签名）；本版同证书重新签名，显式启用 v1（JAR）+ v2 + v3 三重签名，功能与 v2.0 相同，可覆盖升级。
 
 - **v2.0**（versionCode 2）：液态玻璃 UI + 下载/历史/设置三标签、白底线条新图标、批量链接队列、历史管理（删除/重新下载/复制）、画质记忆、剪贴板自动识别、设置页五开关；保留 syndication 主解析 + yt-dlp 降级、分享 intent、Movies/XDownloader。
 - **v1.0**（versionCode 1）：首版。粘贴/分享解析公开帖子视频/GIF，多画质选择，进度/取消，下载历史，yt-dlp 备用引擎。

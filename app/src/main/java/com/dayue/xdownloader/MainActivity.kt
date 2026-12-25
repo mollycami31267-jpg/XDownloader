@@ -631,7 +631,7 @@ class MainActivity : ComponentActivity() {
         engineStatusText = subText("备用引擎：初始化中…")
         about.addView(engineStatusText, matchWrap(topMargin = 6))
         about.addView(subText(
-            "版本 2.0（versionCode 2）· 包名 com.dayue.xdownloader\n" +
+            "版本 2.0.1（versionCode 3）· 包名 com.dayue.xdownloader\n" +
                 "仅支持公开帖子，不登录、不使用 Cookie。\n" +
                 "保存位置：相册 Movies/XDownloader。国内使用需代理/VPN（走系统网络）。"),
             matchWrap(topMargin = 6))

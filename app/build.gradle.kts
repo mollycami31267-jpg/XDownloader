@@ -12,8 +12,8 @@ android {
         applicationId = "com.dayue.xdownloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "2.0.1"
 
         // Dayue's phone is arm64; shipping one ABI keeps the APK much
         // smaller because youtubedl-android bundles Python/FFmpeg.
