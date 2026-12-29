@@ -139,8 +139,8 @@ EXTRA_PKGS="$(cat "$WORK/aarx/packages.txt"):com.yausername.youtubedl_android:co
   --extra-packages "$EXTRA_PKGS" \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
-  --version-code 3 \
-  --version-name 2.0.1 \
+  --version-code 4 \
+  --version-name 2.1.0 \
   "${RES_ZIPS[@]}"
 
 find "$WORK/gen" -name '*.java' > "$WORK/r-sources.txt"

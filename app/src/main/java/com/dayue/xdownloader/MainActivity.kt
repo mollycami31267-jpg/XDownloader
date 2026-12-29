@@ -13,7 +13,10 @@ import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.animation.ValueAnimator
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -60,7 +63,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * X下载器 v2.0：粘贴/分享 X (Twitter) 公开帖子链接，解析并下载其中的视频/GIF。
+ * X下载器 v2.1.0：粘贴/分享 X (Twitter) 公开帖子链接，解析并下载其中的视频/GIF。
  *
  * v2.0 新增：液态玻璃 UI（Compose + Kyant0 Backdrop，见 LiquidGlass.kt，
  * 失败回退普通 View UI）、下载/历史/设置三标签、批量链接队列、
@@ -163,6 +166,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var parseButton: Button
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var progressGlow: View
+    private var progressShimmer: ValueAnimator? = null
+    private val queuePrevStates = mutableMapOf<Int, String>()
     private lateinit var cancelButton: Button
     private lateinit var clipboardBanner: LinearLayout
     private lateinit var clipboardBannerText: TextView
@@ -322,7 +328,7 @@ class MainActivity : ComponentActivity() {
             setTextColor(INK)
         })
         titleBox.addView(TextView(this).apply {
-            text = "v2.0 · 仅公开帖子 · 国内需代理/VPN"
+            text = "v2.1 · 仅公开帖子 · 国内需代理/VPN"
             textSize = 12f
             setTextColor(MUTED)
         })
@@ -384,13 +390,15 @@ class MainActivity : ComponentActivity() {
             if (i == index) {
                 page.visibility = View.VISIBLE
                 if (animate && i != currentTab) {
-                    page.translationX = dir * dp(42).toFloat()
-                    page.animate().translationX(0f)
-                        .setDuration(380)
-                        .setInterpolator(OvershootInterpolator(0.9f))
+                    page.translationX = dir * dp(64).toFloat()
+                    page.scaleX = 0.97f; page.scaleY = 0.97f
+                    page.animate().translationX(0f).scaleX(1f).scaleY(1f)
+                        .setDuration(480)
+                        .setInterpolator(OvershootInterpolator(1.15f))
                         .start()
+                    staggerCards(page, dir)
                 } else {
-                    page.translationX = 0f
+                    page.translationX = 0f; page.scaleX = 1f; page.scaleY = 1f
                 }
             } else {
                 page.visibility = View.GONE
@@ -407,6 +415,38 @@ class MainActivity : ComponentActivity() {
             item.background = if (selected) roundedBg(INK, INK, 18) else null
         }
         if (index == 1) renderHistory()
+    }
+
+    /** v2.1.0: cards of the incoming page spring in staggered. */
+    private fun staggerCards(page: ScrollView, dir: Int) {
+        val body = page.getChildAt(0) as? LinearLayout ?: return
+        for (i in 0 until body.childCount) {
+            val card = body.getChildAt(i)
+            if (card.visibility != View.VISIBLE) continue
+            card.animate().cancel()
+            card.alpha = 0f
+            card.translationY = dp(30).toFloat()
+            card.translationX = dir * dp(14).toFloat()
+            card.animate().alpha(1f).translationY(0f).translationX(0f)
+                .setStartDelay((i * 60).toLong())
+                .setDuration(520)
+                .setInterpolator(OvershootInterpolator(1.25f))
+                .start()
+        }
+    }
+
+    /** Elastic banner dismissal (v2.1.0). */
+    private fun hideBannerAnimated() {
+        if (clipboardBanner.visibility != View.VISIBLE) return
+        clipboardBanner.animate().alpha(0f)
+            .translationY(-dp(22).toFloat()).scaleX(0.94f).scaleY(0.94f)
+            .setDuration(280)
+            .withEndAction {
+                clipboardBanner.visibility = View.GONE
+                clipboardBanner.alpha = 1f
+                clipboardBanner.translationY = 0f
+                clipboardBanner.scaleX = 1f; clipboardBanner.scaleY = 1f
+            }.start()
     }
 
     private fun buildDownloadPage(): LinearLayout {
@@ -434,7 +474,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener {
                 val text = pendingClipboardText ?: return@setOnClickListener
                 markClipboardHandled(text)
-                clipboardBanner.visibility = View.GONE
+                hideBannerAnimated()
                 urlInput.setText(text)
                 startParse()
             }
@@ -442,7 +482,7 @@ class MainActivity : ComponentActivity() {
         bannerRow.addView(pillButton("忽略", primary = false).apply {
             setOnClickListener {
                 pendingClipboardText?.let { markClipboardHandled(it) }
-                clipboardBanner.visibility = View.GONE
+                hideBannerAnimated()
             }
         }, LinearLayout.LayoutParams(0, dp(44), 1f))
         clipboardBanner.addView(bannerRow, matchWrap())
@@ -500,7 +540,18 @@ class MainActivity : ComponentActivity() {
             progressBackgroundTintList =
                 ColorStateList.valueOf(Color.argb(50, 20, 24, 36))
         }
-        inputCard.addView(progressBar, matchWrap(topMargin = 10))
+        progressGlow = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0x000088FF, 0xAAFFFFFF.toInt(), 0x000088FF))
+            visibility = View.GONE
+        }
+        val progressFrame = FrameLayout(this)
+        progressFrame.addView(progressBar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        progressFrame.addView(progressGlow, FrameLayout.LayoutParams(
+            dp(72), dp(6)).apply { gravity = Gravity.CENTER_VERTICAL })
+        inputCard.addView(progressFrame, matchWrap(topMargin = 10))
         cancelButton = pillButton("取消队列 / 下载", primary = false).apply {
             visibility = View.GONE
             setOnClickListener { cancelCurrent() }
@@ -631,7 +682,7 @@ class MainActivity : ComponentActivity() {
         engineStatusText = subText("备用引擎：初始化中…")
         about.addView(engineStatusText, matchWrap(topMargin = 6))
         about.addView(subText(
-            "版本 2.0.1（versionCode 3）· 包名 com.dayue.xdownloader\n" +
+            "版本 2.1.0（versionCode 4）· 包名 com.dayue.xdownloader\n" +
                 "仅支持公开帖子，不登录、不使用 Cookie。\n" +
                 "保存位置：相册 Movies/XDownloader。国内使用需代理/VPN（走系统网络）。"),
             matchWrap(topMargin = 6))
@@ -696,14 +747,49 @@ class MainActivity : ComponentActivity() {
             this.bottomMargin = dp(bottomMargin)
         }
 
-    /** Translucent white glass fill + bright rim, over the colour glow. */
-    private fun glassBg(radiusDp: Int, alpha: Float): GradientDrawable =
-        GradientDrawable().apply {
+    /**
+     * v2.1.0 glass: diagonal flowing gradient fill, bright
+     * specular top rim, cyan/pink dispersion edge strokes,
+     * over the colour glow behind the page.
+     */
+    private fun glassBg(radiusDp: Int, alpha: Float): Drawable {
+        val a = (alpha * 255).toInt()
+        val fill = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                Color.argb(a, 255, 255, 255),
+                Color.argb((a * 0.82f).toInt(), 238, 244, 255),
+                Color.argb((a * 0.9f).toInt(), 255, 240, 248)
+            )).apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(radiusDp).toFloat()
-            setColor(Color.argb((alpha * 255).toInt(), 255, 255, 255))
-            setStroke(dp(1), Color.argb(200, 255, 255, 255))
         }
+        fun rim(stroke: Int): GradientDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(Color.TRANSPARENT)
+            setStroke(dp(1), stroke)
+        }
+        val specular = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.argb(150, 255, 255, 255), Color.TRANSPARENT)
+        ).apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+        val layers = LayerDrawable(arrayOf(
+            fill,
+            rim(Color.argb(90, 34, 211, 238)),   // cyan dispersion
+            rim(Color.argb(90, 255, 122, 198)),  // pink dispersion
+            rim(Color.argb(220, 255, 255, 255)), // bright rim
+            specular
+        ))
+        // offset dispersion rims to opposite edges
+        layers.setLayerInset(1, dp(1), 0, 0, 0)
+        layers.setLayerInset(2, 0, 0, dp(1), 0)
+        layers.setLayerInset(4, 0, 0, 0, dp(26))
+        return layers
+    }
 
     private fun glassCard(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -754,10 +840,11 @@ class MainActivity : ComponentActivity() {
         view.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN ->
-                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90).start()
+                    v.animate().scaleX(0.94f).scaleY(0.90f)
+                        .setDuration(90).start()
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(320)
-                        .setInterpolator(OvershootInterpolator(2.2f)).start()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(420)
+                        .setInterpolator(OvershootInterpolator(2.9f)).start()
             }
             false
         }
@@ -782,7 +869,70 @@ class MainActivity : ComponentActivity() {
         downloadSelectedButton.isEnabled = !b
         downloadAllButton.isEnabled = !b
         cancelButton.visibility = if (b && showCancel) View.VISIBLE else View.GONE
-        if (!b) progressBar.visibility = View.GONE
+        if (b) startProgressShimmer() else {
+            progressBar.visibility = View.GONE
+            stopProgressShimmer()
+            val msg = statusText.text.toString()
+            when {
+                msg.contains("失败") && !msg.contains("完成") ->
+                    shakeView(statusText)
+                msg.contains("完成") || msg.contains("已保存") ||
+                    msg.contains("解析成功") -> bounceView(statusText)
+            }
+        }
+    }
+
+    /** v2.1.0 flowing highlight sweeping the progress bar. */
+    private fun startProgressShimmer() {
+        if (!::progressGlow.isInitialized) return
+        progressGlow.visibility = View.VISIBLE
+        if (progressShimmer?.isRunning == true) return
+        progressShimmer = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1100
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener { anim ->
+                progressGlow.visibility =
+                    if (progressBar.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+                val parent = progressGlow.parent as? View ?: return@addUpdateListener
+                val travel = (parent.width - progressGlow.width).coerceAtLeast(0)
+                progressGlow.translationX = travel * (anim.animatedValue as Float)
+                progressGlow.alpha = 0.35f + 0.65f *
+                    kotlin.math.sin((anim.animatedValue as Float) * Math.PI).toFloat()
+            }
+            start()
+        }
+    }
+
+    private fun stopProgressShimmer() {
+        progressShimmer?.cancel(); progressShimmer = null
+        if (::progressGlow.isInitialized) progressGlow.visibility = View.GONE
+    }
+
+    private fun bounceView(v: View) {
+        v.animate().cancel()
+        v.scaleX = 0.92f; v.scaleY = 0.92f
+        v.animate().scaleX(1f).scaleY(1f).setDuration(520)
+            .setInterpolator(OvershootInterpolator(2.6f)).start()
+    }
+
+    private fun shakeView(v: View) {
+        v.animate().cancel()
+        val d = dp(7).toFloat()
+        v.animate().translationX(d).setDuration(55).withEndAction {
+            v.animate().translationX(-d).setDuration(70).withEndAction {
+                v.animate().translationX(d * 0.6f).setDuration(60).withEndAction {
+                    v.animate().translationX(0f).setDuration(160)
+                        .setInterpolator(OvershootInterpolator(2f)).start()
+                }.start()
+            }.start()
+        }.start()
+    }
+
+    /** Smooth progress instead of jumpy steps (v2.1.0). */
+    private fun setProgressSmooth(pct: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            progressBar.setProgress(pct.coerceIn(0, 100), true)
+        } else progressBar.progress = pct.coerceIn(0, 100)
     }
 
     // ---------------------------------------------------------- clipboard
@@ -830,10 +980,12 @@ class MainActivity : ComponentActivity() {
         if (clipboardBanner.visibility != View.VISIBLE) {
             clipboardBanner.visibility = View.VISIBLE
             clipboardBanner.alpha = 0f
-            clipboardBanner.translationY = -dp(14).toFloat()
+            clipboardBanner.translationY = -dp(30).toFloat()
+            clipboardBanner.scaleX = 0.92f; clipboardBanner.scaleY = 0.92f
             clipboardBanner.animate().alpha(1f).translationY(0f)
-                .setDuration(420)
-                .setInterpolator(OvershootInterpolator(1.4f)).start()
+                .scaleX(1f).scaleY(1f)
+                .setDuration(560)
+                .setInterpolator(OvershootInterpolator(1.9f)).start()
         }
     }
 
@@ -1147,7 +1299,13 @@ class MainActivity : ComponentActivity() {
 
         mediaBox.removeAllViews()
         tweet.media.forEachIndexed { index, item ->
-            mediaBox.addView(mediaRow(index, item), matchWrap(topMargin = 10))
+            val row = mediaRow(index, item)
+            pressAnim(row)
+            mediaBox.addView(row, matchWrap(topMargin = 10))
+            row.alpha = 0f; row.translationY = dp(24).toFloat()
+            row.animate().alpha(1f).translationY(0f)
+                .setStartDelay((index * 70).toLong()).setDuration(500)
+                .setInterpolator(OvershootInterpolator(1.3f)).start()
         }
         loadCover(tweet.media.firstOrNull()?.coverUrl)
     }
@@ -1323,7 +1481,7 @@ class MainActivity : ComponentActivity() {
             toast("正在下载，等当前队列结束或先取消")
             return
         }
-        queueItems.clear()
+        queueItems.clear(); queuePrevStates.clear()
         links.forEach { queueItems += QueueItem(it) }
         cancelRequested.set(false)
         setBusy(true, showCancel = true)
@@ -1484,7 +1642,27 @@ class MainActivity : ComponentActivity() {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.MIDDLE
             }, matchWrap(topMargin = 2))
+            pressAnim(row)
             queueBox.addView(row, matchWrap(topMargin = 8))
+            val prev = queuePrevStates[i]
+            if (prev != null && prev != item.state) {
+                when {
+                    item.done -> bounceView(row)
+                    item.failed -> shakeView(row)
+                    else -> {
+                        row.scaleX = 0.97f; row.scaleY = 0.97f
+                        row.animate().scaleX(1f).scaleY(1f)
+                            .setDuration(420)
+                            .setInterpolator(OvershootInterpolator(2f)).start()
+                    }
+                }
+            } else if (prev == null) {
+                row.alpha = 0f; row.translationX = dp(26).toFloat()
+                row.animate().alpha(1f).translationX(0f)
+                    .setStartDelay((i * 55).toLong()).setDuration(480)
+                    .setInterpolator(OvershootInterpolator(1.25f)).start()
+            }
+            queuePrevStates[i] = item.state
         }
     }
 
@@ -1535,7 +1713,7 @@ class MainActivity : ComponentActivity() {
                                 if (eta >= 0) append(" · 剩余 ${eta}秒")
                             }
                             runOnUiThread {
-                                progressBar.progress = pct
+                                setProgressSmooth(pct)
                                 setStatus(msg)
                             }
                         }
@@ -1639,7 +1817,7 @@ class MainActivity : ComponentActivity() {
         try {
             YoutubeDL.getInstance().execute(request, processId) { progress, eta, _ ->
                 runOnUiThread {
-                    progressBar.progress = progress.toInt().coerceIn(0, 100)
+                    setProgressSmooth(progress.toInt())
                     setStatus(prefix + "备用引擎下载中 · ${"%.1f".format(progress)}%" +
                         if (eta > 0) " · 剩余 ${eta}秒" else "")
                 }
@@ -1820,9 +1998,13 @@ class MainActivity : ComponentActivity() {
             .setMessage("只清除记录，不会删除已下载到相册的文件。")
             .setNegativeButton("取消", null)
             .setPositiveButton("清空") { _, _ ->
-                historyPrefs().edit().remove("items").apply()
-                renderHistory()
-                toast("历史已清空")
+                historyBox.animate().alpha(0f).translationY(dp(18).toFloat())
+                    .setDuration(300).withEndAction {
+                        historyPrefs().edit().remove("items").apply()
+                        historyBox.alpha = 1f; historyBox.translationY = 0f
+                        renderHistory()
+                        toast("历史已清空")
+                    }.start()
             }
             .show()
     }
@@ -1878,10 +2060,21 @@ class MainActivity : ComponentActivity() {
                 setOnClickListener { copyLink(link) }
             }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
             actions.addView(smallButton("删除", primary = false).apply {
-                setOnClickListener { deleteHistoryAt(i) }
+                setOnClickListener {
+                    row.animate().alpha(0f)
+                        .translationX(dp(60).toFloat()).scaleY(0.85f)
+                        .setDuration(300)
+                        .withEndAction { deleteHistoryAt(i) }.start()
+                }
             }, LinearLayout.LayoutParams(0, dp(40), 1f))
             row.addView(actions, matchWrap())
+            pressAnim(row)
             historyBox.addView(row, matchWrap(topMargin = 10))
+            row.alpha = 0f; row.translationY = dp(22).toFloat()
+            row.animate().alpha(1f).translationY(0f)
+                .setStartDelay((i * 45).toLong().coerceAtMost(360))
+                .setDuration(480)
+                .setInterpolator(OvershootInterpolator(1.2f)).start()
         }
     }
 

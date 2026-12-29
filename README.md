@@ -1,7 +1,7 @@
 # X下载器 (XDownloader)
 
 把 X（Twitter）公开帖子里的视频 / GIF 下载到手机相册的安卓小工具。
-包名 `com.dayue.xdownloader`，版本 2.0.1（versionCode 3），仅 arm64-v8a，Android 8.0+（minSdk 26）。
+包名 `com.dayue.xdownloader`，版本 2.1.0（versionCode 4），仅 arm64-v8a，Android 8.0+（minSdk 26）。
 
 ## 下载
 
@@ -18,6 +18,16 @@ APK 在 [Releases](https://github.com/mollycami31267-jpg/XDownloader/releases/la
 - 下载带进度、速度、剩余时间，可取消；多个视频排队顺序下载。
 - 文件保存到系统相册 `Movies/XDownloader`，文件名形如 `@NASA_2123798314843787300_1_1920x1080.mp4`。
 - 主解析走 X 官方 syndication 接口（`cdn.syndication.twimg.com/tweet-result`，含其签名参数算法）；失败（403/网络/无媒体）时自动降级到内置 yt-dlp 备用引擎。
+
+### v2.1.0 新增（动画与液态玻璃加强，与 FitPop 同步）
+
+- 导航药丸按住升透镜更明显、速度拉伸加大、快速甩动可投影落位到下一标签；轻点与任意位置拖拽保留。
+- 页面切换弹簧加强，卡片错峰入场；解析结果媒体行、队列行、历史行同样错峰弹入。
+- 下载进度平滑推进 + 流光扫过；队列状态变化时完成弹跳、失败抖动、进行中轻弹；状态文案完成弹跳/失败抖动。
+- 按钮/卡片/行按压形变加强（压扁 + 弹簧过冲回弹）；玻璃卡新增镜面顶部 rim、青/粉色散边缘与对角流动渐变，底栏折射色散加码。
+- 剪贴板横幅弹性滑入/滑出；历史单删滑出、清空淡出动画。
+- 掉帧自适应玻璃质量：持续长帧自动降低底栏 blur/lens 强度（最低约 0.45，玻璃不消失），流畅约 3 秒后逐步恢复。
+- 功能、权限、签名不变：公开帖 only、syndication + yt-dlp 降级、批量队列、历史管理、画质记忆、剪贴板横幅、五项设置、Movies/XDownloader。
 
 ### v2.0 新增
 
@@ -61,6 +71,8 @@ APK 在 [Releases](https://github.com/mollycami31267-jpg/XDownloader/releases/la
   （与 v1.0 同签名，可覆盖升级）。
 
 ## 版本日志
+
+- **v2.1.0**（versionCode 4）：动画与液态玻璃加强版（见上 v2.1.0 新增），同签名覆盖升级，显式 v1+v2+v3 三重签名。
 
 - **v2.0.1**（versionCode 3）：安装修复版。v2.0 在部分荣耀机型经 MT 管理器安装时提示「该安装包未包含任何证书」（v2.0 仅 v2/v3 签名）；本版同证书重新签名，显式启用 v1（JAR）+ v2 + v3 三重签名，功能与 v2.0 相同，可覆盖升级。
 

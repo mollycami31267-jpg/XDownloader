@@ -1,6 +1,6 @@
 package com.dayue.xdownloader
 
-// X下载器 v2.0 true liquid glass shell (adapted from FitPop v2.1.7).
+// X下载器 v2.1.0 true liquid glass shell (adapted from FitPop v2.1.7).
 //
 // Engine: Kyant0/AndroidLiquidGlass "Backdrop" 2.0.2
 // (io.github.kyant0:backdrop, Apache-2.0) — real-time AGSL
@@ -126,6 +126,45 @@ fun XLiquidShell(
     onSelect: (Int) -> Unit
 ) {
     val backdrop = rememberLayerBackdrop()
+    // v2.1.0 adaptive glass quality (same self-implemented
+    // approach as FitPop v2.2.0): sustained long frames step
+    // blur/lens strength down (glass stays, cheaper), ~3s of
+    // smooth frames step it back up. Never removes glass.
+    var glassQuality by remember {
+        androidx.compose.runtime.mutableFloatStateOf(1f)
+    }
+    LaunchedEffect(Unit) {
+        var last = 0L
+        var slow = 0
+        var smoothSince = 0L
+        while (true) {
+            androidx.compose.runtime.withFrameNanos { now ->
+                if (last != 0L) {
+                    val ms = (now - last) / 1_000_000f
+                    when {
+                        ms > 26f -> {
+                            slow++; smoothSince = 0L
+                            if (slow >= 8 && glassQuality > 0.45f) {
+                                glassQuality = (glassQuality * 0.75f)
+                                    .coerceAtLeast(0.45f); slow = 0
+                            }
+                        }
+                        ms < 18f -> {
+                            slow = 0
+                            if (smoothSince == 0L) smoothSince = now
+                            if (glassQuality < 1f &&
+                                now - smoothSince > 3_000_000_000L) {
+                                glassQuality = (glassQuality / 0.75f)
+                                    .coerceAtMost(1f); smoothSince = now
+                            }
+                        }
+                        else -> { slow = 0; smoothSince = 0L }
+                    }
+                }
+                last = now
+            }
+        }
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -149,6 +188,7 @@ fun XLiquidShell(
             onTabSelected = onSelect,
             backdrop = backdrop,
             tabsCount = tabs.size,
+            glassQuality = glassQuality,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
@@ -262,6 +302,7 @@ private fun LiquidBottomTabs(
     onTabSelected: (index: Int) -> Unit,
     backdrop: Backdrop,
     tabsCount: Int,
+    glassQuality: Float = 1f,
     modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit
 ) {
@@ -311,7 +352,7 @@ private fun LiquidBottomTabs(
                 valueRange = 0f..(tabsCount - 1).toFloat(),
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
-                pressedScale = 86f / 56f,
+                pressedScale = 92f / 56f,
                 onDragStarted = { position ->
                     // press anywhere in the capsule and the
                     // pill glides to the finger, then follows
@@ -335,7 +376,11 @@ private fun LiquidBottomTabs(
                                 with(density) { 4f.dp.toPx() }) / tabWidth
                         ).toInt().fastCoerceIn(0, tabsCount - 1)
                     } else {
-                        gesture.finger.fastRoundToInt()
+                        // v2.1.0 fling: project the release
+                        // velocity so a fast flick lands on the
+                        // next tab even before halfway.
+                        (gesture.finger + velocity * 0.22f)
+                            .fastRoundToInt()
                             .fastCoerceIn(0, tabsCount - 1)
                     }
                     gesture.finger = targetIndex.toFloat()
@@ -385,9 +430,13 @@ private fun LiquidBottomTabs(
                     shape = { Capsule() },
                     effects = {
                         vibrancy()
-                        blur(12f.dp.toPx())
-                        lens(48f.dp.toPx(), 62f.dp.toPx(), depthEffect = true, chromaticAberration = true)
+                        blur((7f + 7f * glassQuality).dp.toPx())
+                        lens(
+                            (40f + 20f * glassQuality).dp.toPx(),
+                            (52f + 24f * glassQuality).dp.toPx(),
+                            depthEffect = true, chromaticAberration = true)
                     },
+                    highlight = { Highlight.Default.copy(alpha = 0.9f) },
                     layerBlock = {
                         val progress = dampedDragAnimation.pressProgress
                         val scale = lerp(
@@ -453,9 +502,10 @@ private fun LiquidBottomTabs(
                     shape = { Capsule() },
                     effects = {
                         val progress = dampedDragAnimation.pressProgress
+                        val q = 0.72f + 0.28f * glassQuality
                         lens(
-                            (34f + 22f * progress).dp.toPx(),
-                            (54f + 30f * progress).dp.toPx(),
+                            (38f + 30f * progress).dp.toPx() * q,
+                            (60f + 40f * progress).dp.toPx() * q,
                             depthEffect = true,
                             chromaticAberration = true
                         )
@@ -479,10 +529,10 @@ private fun LiquidBottomTabs(
                         scaleX = dampedDragAnimation.scaleX
                         scaleY = dampedDragAnimation.scaleY
                         val velocity = dampedDragAnimation.velocity / 10f
-                        scaleX /= 1f - (velocity * 0.95f)
-                            .fastCoerceIn(-0.28f, 0.28f)
-                        scaleY *= 1f - (velocity * 0.35f)
-                            .fastCoerceIn(-0.28f, 0.28f)
+                        scaleX /= 1f - (velocity * 1.15f)
+                            .fastCoerceIn(-0.38f, 0.38f)
+                        scaleY *= 1f - (velocity * 0.45f)
+                            .fastCoerceIn(-0.34f, 0.34f)
                     },
                     onDrawSurface = {
                         val progress = dampedDragAnimation.pressProgress
@@ -491,6 +541,19 @@ private fun LiquidBottomTabs(
                             alpha = 1f - progress
                         )
                         drawRect(Color.Black.copy(alpha = 0.03f * progress))
+                        // specular rim: bright top edge fading
+                        // down, stronger while pressed (lifted)
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(
+                                        alpha = 0.55f + 0.35f * progress),
+                                    Color.White.copy(alpha = 0f),
+                                    Color(0xFFFF7AC6).copy(
+                                        alpha = 0.10f + 0.12f * progress)
+                                )
+                            )
+                        )
                     }
                 )
                 .height(56f.dp)
